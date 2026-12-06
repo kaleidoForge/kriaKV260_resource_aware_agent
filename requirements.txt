@@ -1,0 +1,5 @@
+psutil>=5.9.0
+# On Kria KV260 Ubuntu 22.04 aarch64 (Python 3.10), install prebuilt wheel:
+# pip install https://github.com/abetlen/llama-cpp-python/releases/download/v0.2.72/llama_cpp_python-0.2.72-cp310-cp310-linux_aarch64.whl
+llama-cpp-python>=0.2.72
+
