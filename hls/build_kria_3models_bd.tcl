@@ -42,6 +42,8 @@ create_bd_design "design_1"
 create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e:* zynq_ultra_ps_e_0
 set_property -dict [list \
     CONFIG.PSU__USE__M_AXI_GP0 {1} \
+    CONFIG.PSU__USE__M_AXI_GP1 {0} \
+    CONFIG.PSU__USE__M_AXI_GP2 {0} \
     CONFIG.PSU__USE__S_AXI_GP2 {1} \
     CONFIG.PSU__USE__S_AXI_GP3 {1} \
     CONFIG.PSU__USE__S_AXI_GP4 {1} \
@@ -138,30 +140,45 @@ foreach hls_cell {model_regular_0 model_pileup_0 model_saturated_0} {
     }
 }
 
-# 6. Auto-connect DMA AXI-MM data ports to HP0, HP1, HP2 on Zynq PS
+# 6. Connect each DMA (MM2S + S2MM) via a dedicated 2-to-1 AXI SmartConnect to HP0, HP1, HP2
+set rst_cells [get_bd_cells -filter {VLNV =~ "*proc_sys_reset*"}]
+if {[llength $rst_cells] == 0} {
+    create_bd_cell -type ip -vlnv xilinx.com:ip:proc_sys_reset:* rst_ps8_0_100M
+    connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins rst_ps8_0_100M/slowest_sync_clk]
+    connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_resetn0] [get_bd_pins rst_ps8_0_100M/ext_reset_in]
+    set rst_cell [get_bd_cells rst_ps8_0_100M]
+} else {
+    set rst_cell [lindex $rst_cells 0]
+}
+set rst_pin [get_bd_pins "${rst_cell}/peripheral_aresetn"]
+
 array set hp_map {
-    regular   S_AXI_HP0_FPD
-    pileup    S_AXI_HP1_FPD
-    saturated S_AXI_HP2_FPD
+    regular   {S_AXI_HP0_FPD saxihp0_fpd_aclk}
+    pileup    {S_AXI_HP1_FPD saxihp1_fpd_aclk}
+    saturated {S_AXI_HP2_FPD saxihp2_fpd_aclk}
 }
 
 foreach key {regular pileup saturated} {
-    set hp_port $hp_map($key)
-    foreach master_pin [list "axi_dma_${key}/M_AXI_MM2S" "axi_dma_${key}/M_AXI_S2MM"] {
-        apply_bd_automation -rule xilinx.com:bd_rule:axi4 -config [list \
-            Clk_master {/zynq_ultra_ps_e_0/pl_clk0 (100 MHz)} \
-            Clk_slave {/zynq_ultra_ps_e_0/pl_clk0 (100 MHz)} \
-            Clk_xbar {Auto} \
-            Master "/${master_pin}" \
-            Slave "/zynq_ultra_ps_e_0/${hp_port}" \
-            ddr_seg {Auto} \
-            intc_ip {New AXI SmartConnect} \
-            master_apm {0} \
-        ] [get_bd_intf_pins "zynq_ultra_ps_e_0/${hp_port}"]
-    }
+    set hp_port [lindex $hp_map($key) 0]
+    set hp_clk  [lindex $hp_map($key) 1]
+    set smc_name "axi_smc_${key}"
+    set dma_name "axi_dma_${key}"
+
+    create_bd_cell -type ip -vlnv xilinx.com:ip:smartconnect:* $smc_name
+    set_property -dict [list CONFIG.NUM_SI {2} CONFIG.NUM_MI {1}] [get_bd_cells $smc_name]
+
+    connect_bd_intf_net [get_bd_intf_pins "${dma_name}/M_AXI_MM2S"] [get_bd_intf_pins "${smc_name}/S00_AXI"]
+    connect_bd_intf_net [get_bd_intf_pins "${dma_name}/M_AXI_S2MM"] [get_bd_intf_pins "${smc_name}/S01_AXI"]
+    connect_bd_intf_net [get_bd_intf_pins "${smc_name}/M00_AXI"]    [get_bd_intf_pins "zynq_ultra_ps_e_0/${hp_port}"]
+
+    connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins "${smc_name}/aclk"]
+    connect_bd_net $rst_pin                                [get_bd_pins "${smc_name}/aresetn"]
+    connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins "zynq_ultra_ps_e_0/${hp_clk}"]
+    connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins "${dma_name}/m_axi_mm2s_aclk"]
+    connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] [get_bd_pins "${dma_name}/m_axi_s2mm_aclk"]
 }
 
-# Connect any remaining HLS clock/reset pins to pl_clk0 and proc_sys_reset
+# Connect HLS clock (ap_clk) and active-low reset (ap_rst_n) pins to pl_clk0 and proc_sys_reset
 foreach hls_cell {model_regular_0 model_pileup_0 model_saturated_0} {
     set clk_pins [get_bd_pins -of_objects [get_bd_cells $hls_cell] -filter {TYPE == clk}]
     foreach cpin $clk_pins {
@@ -169,11 +186,20 @@ foreach hls_cell {model_regular_0 model_pileup_0 model_saturated_0} {
             connect_bd_net [get_bd_pins zynq_ultra_ps_e_0/pl_clk0] $cpin
         }
     }
+    set rpins [get_bd_pins -of_objects [get_bd_cells $hls_cell] -filter {TYPE == rst}]
+    foreach rpin $rpins {
+        if {[llength [get_bd_nets -of_objects $rpin]] == 0} {
+            connect_bd_net $rst_pin $rpin
+        }
+    }
 }
 
 assign_bd_address
 validate_bd_design
 save_bd_design
+
+# Export standalone Block Design Tcl for reproducibility / KalEdge inspection
+write_bd_tcl -force [file join $out_dir "design_1_exported.tcl"]
 
 # 7. Generate HDL wrapper, synthesize, implement, and write bitstream
 set bd_file [get_files design_1.bd]
@@ -183,7 +209,12 @@ add_files -norecurse $wrapper_file
 set_property top design_1_wrapper [current_fileset]
 update_compile_order -fileset sources_1
 
-launch_runs impl_1 -to_step write_bitstream -jobs 4
+if {[info exists ::env(SKIP_BITSTREAM)] && $::env(SKIP_BITSTREAM) == "1"} {
+    puts "SKIP_BITSTREAM=1 set: Block Design validated and saved without running impl_1."
+    exit 0
+}
+
+launch_runs impl_1 -to_step write_bitstream -jobs 8
 wait_on_run impl_1
 
 # 8. Export .bit and .hwh pair for PYNQ on Kria KV260
@@ -199,3 +230,4 @@ puts "  [file join $out_dir pulse_3models.bit]"
 puts "  [file join $out_dir pulse_3models.hwh]"
 puts "====================================================================="
 exit 0
+
