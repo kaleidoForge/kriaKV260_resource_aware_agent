@@ -12,6 +12,9 @@ Branch `feat/fpga-pulse-models`: extends the three-tier resource-aware Edge AI o
 2. **Tier 1 (`Tier1_Fast_Route`)**: Fast lightweight router resolving high-confidence `SATURATED` pulses (clipping plateau at `>= 16380`) to `fpga_saturated` and high-confidence `PILEUP` pulses (secondary rise or delayed peak on the decay tail) to `fpga_pileup`.
 3. **Tier 2 (`Tier2_Agent` + `Tier2_RAM_Guarded`)**: Invoked only for genuinely borderline or ambiguous pulses and only when free RAM in `/proc/meminfo` is above `--min-ram-mb` (default `512 MB`). Because all 3 specialist IPs reside in the same FPGA overlay, Tier 2 probes two candidate FPGA IPs in microseconds alongside local history tools and uses `llama-cpp-python` (`KRIA_SLM_MODEL`) or a deterministic tool-grounded fallback to finalize routing.
 
+![alt text](docs/kria_3models_architecture.jpg)
+
+
 ## Project Structure
 
 ```text
@@ -32,7 +35,7 @@ Expected CSV format: header `class,p0,p1,...,p60` where `class` is `0` (`REGULAR
 
 ```bash
 python3 kria_runner.py \
-  --dataset /media/ro/Data/datasets/background_cs137/Npulsos_saturados_balanced_1200.csv \
+  --dataset /path/to/Npulsos_saturados_balanced_1200.csv \
   --cycles 30 \
   --shuffle
 ```
@@ -41,7 +44,7 @@ To evaluate all 3,600 pulses in summary mode:
 
 ```bash
 python3 kria_runner.py \
-  --dataset /media/ro/Data/datasets/background_cs137/Npulsos_saturados_balanced_1200.csv \
+  --dataset /path/to/Npulsos_saturados_balanced_1200.csv \
   --cycles 0 \
   --shuffle \
   --quiet
@@ -68,6 +71,8 @@ sudo KRIA_SLM_MODEL=~/kria_agent/models/qwen2.5-0.5b-instruct-q4_k_m.gguf \
 ```
 
 ## Measured Results on AMD Kria KV260 Hardware (`xck26-sfvc784-2LV-c`, 4 GB DDR4)
+
+![alt text](docs/bd.png)
 
 ### FPGA Implementation (`Vivado 2024.1` + `Vitis_HLS 2024.1`, 100 MHz PL Clock)
 

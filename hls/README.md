@@ -16,7 +16,7 @@ This directory contains the end-to-end hardware synthesis flow to train, convert
 
 ```bash
 python3 hls/train_models.py \
-  --dataset /media/ro/Data/datasets/background_cs137/Npulsos_saturados_balanced_1200.csv \
+  --dataset /path/to/Npulsos_saturados_balanced_1200.csv \
   --epochs 40
 ```
 
@@ -58,3 +58,4 @@ sudo /usr/local/share/pynq-venv/bin/python3 kria_runner.py \
   --cycles 100 \
   --shuffle
 ```
+
