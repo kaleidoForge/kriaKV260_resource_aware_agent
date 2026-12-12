@@ -1,39 +1,38 @@
-"""Resource-aware tiered inference and bounded local agent for AMD Kria KV260."""
+"""Resource-aware tiered inference and bounded local agent for 3 FPGA pulse models on Kria KV260."""
 
 from collections import deque
 from dataclasses import dataclass
 import json
 import os
 import time
-from typing import Any, Callable, Deque, Dict, Optional, Tuple
+from typing import Any, Deque, Dict, Optional, Tuple
+
+from fpga_models import FpgaModelOutput, KriaFpgaModelPool
+from pulse_data import (
+    CLASS_TO_MODEL,
+    MODEL_TO_CLASS,
+    PULSE_CLASSES,
+    PulseFeatures,
+    PulseSample,
+    extract_pulse_features,
+)
 
 
-STATE_NAMES = {
-    0: "NORMAL",
-    1: "WARNING",
-    2: "FAULT",
-}
-
-
-@dataclass
-class TelemetrySample:
-    """Telemetry summary produced by FPGA PL logic or simulated sensor stream."""
-
-    seq: int
-    mean: float
-    rms: float
-    peak: float
-    anomaly: int
-    pl_latency_us: float = 0.0
+STATE_NAMES = PULSE_CLASSES
 
 
 @dataclass
 class DecisionResult:
-    """Structured output returned by the tiered resource-aware pipeline."""
+    """Structured output returned by the 3-tier FPGA pulse orchestrator."""
 
     seq: int
     tier: str
     state: int
+    true_class: Optional[int]
+    fpga_model: str
+    fpga_backend: str
+    energy_est: float
+    pl_latency_us: float
     confidence: float
     latency_ms: float
     free_ram_mb: float
@@ -54,77 +53,102 @@ def get_free_ram_mb() -> float:
     return 0.0
 
 
-def parse_telemetry_packet(packet: str) -> TelemetrySample:
-    """Parse key-value telemetry string from PL wrapper or mock generator."""
-    fields: Dict[str, str] = {}
-    for item in packet.strip().split(","):
-        if "=" in item:
-            k, v = item.split("=", 1)
-            fields[k.strip()] = v.strip()
-
-    return TelemetrySample(
-        seq=int(fields["seq"]),
-        mean=float(fields["mean"]),
-        rms=float(fields["rms"]),
-        peak=float(fields["peak"]),
-        anomaly=int(fields["anomaly"]),
-        pl_latency_us=float(fields.get("pl_latency_us", "0.0")),
+def tier0_is_clear_regular(features: PulseFeatures) -> bool:
+    """Fast sub-millisecond prefilter for clean single-peak regular pulses."""
+    return (
+        features.saturated_samples == 0
+        and features.peak < 16000.0
+        and 24 <= features.peak_idx <= 33
+        and features.pos_tail_steps == 0
+        and features.rerise_ratio < 0.01
+        and features.tail_ratio <= 0.785
     )
 
 
-def tier1_fast_classify(sample: TelemetrySample) -> Tuple[int, float]:
-    """Run a sub-millisecond lightweight score on telemetry features."""
-    if sample.anomaly == 0:
-        return 0, 0.99
+def tier1_fast_route(features: PulseFeatures) -> Tuple[int, float, str]:
+    """Classify obvious saturated or pileup pulses without invoking the SLM."""
+    if features.saturated_samples >= 3:
+        return 2, 0.98, "saturated plateau at 14-bit ADC ceiling"
 
-    if sample.peak >= 0.80 or sample.rms >= 0.36:
-        return 2, 0.95
+    if features.saturated_samples == 0 and (
+        features.pos_tail_steps >= 4
+        or features.rerise_ratio >= 0.04
+        or (features.peak_idx >= 38 and features.tail_ratio >= 0.82)
+    ):
+        return 1, 0.94, "clear secondary rise or delayed peak on decay tail"
 
-    return 1, 0.58
+    # Borderline / ambiguous cases escalate to Tier 2
+    if features.saturated_samples >= 1 or features.peak >= 16000.0:
+        return 2, 0.62, "near-saturation peak without clear clipping plateau"
+
+    if (
+        features.pos_tail_steps >= 1
+        or features.rerise_ratio >= 0.008
+        or features.peak_idx >= 34
+        or features.tail_ratio > 0.785
+    ):
+        return 1, 0.60, "borderline tail elevation or weak secondary bump"
+
+    return 0, 0.65, "unusual peak timing for regular pulse"
 
 
-class LocalToolRegistry:
+class LocalPulseToolRegistry:
     """Bounded diagnostic tools exposed to the local Tier 2 agent."""
 
     def __init__(self, history_size: int = 16) -> None:
-        self._history: Deque[TelemetrySample] = deque(maxlen=history_size)
+        self._history: Deque[Tuple[int, PulseFeatures]] = deque(maxlen=history_size)
 
-    def record(self, sample: TelemetrySample) -> None:
-        self._history.append(sample)
+    def record(self, predicted_class: int, features: PulseFeatures) -> None:
+        self._history.append((predicted_class, features))
 
     def get_recent_history(self, n: int = 5) -> Dict[str, Any]:
-        """Return recent anomaly counts and peak trend from local memory."""
+        """Return recent class distribution and average peak from local memory."""
         recent = list(self._history)[-max(1, min(n, 10)) :]
-        anomalies = sum(s.anomaly for s in recent)
-        avg_rms = round(sum(s.rms for s in recent) / max(1, len(recent)), 3)
+        counts = {0: 0, 1: 0, 2: 0}
+        for cls, _ in recent:
+            if cls in counts:
+                counts[cls] += 1
+        avg_peak = round(sum(f.peak for _, f in recent) / max(1, len(recent)), 1)
         return {
             "window_count": len(recent),
-            "anomaly_events": anomalies,
-            "avg_rms": avg_rms,
+            "regular_count": counts[0],
+            "pileup_count": counts[1],
+            "saturated_count": counts[2],
+            "avg_peak": avg_peak,
         }
 
-    def run_crest_factor_check(self, peak: float, rms: float) -> Dict[str, Any]:
-        """Distinguish isolated spikes from sustained waveform drift."""
-        crest_factor = round(peak / max(rms, 1e-6), 2)
-        signature = "isolated_spike" if crest_factor >= 2.2 else "sustained_drift"
-        return {"crest_factor": crest_factor, "signature": signature}
+    @staticmethod
+    def inspect_pulse_morphology(features: PulseFeatures) -> Dict[str, Any]:
+        """Summarize key morphological cues for the Tier 2 agent."""
+        return {
+            "peak": features.peak,
+            "peak_idx": features.peak_idx,
+            "saturated_samples": features.saturated_samples,
+            "tail_ratio": features.tail_ratio,
+            "rerise_ratio": features.rerise_ratio,
+            "pos_tail_steps": features.pos_tail_steps,
+        }
 
 
 class ResourceAwareOrchestrator:
-    """Three-tier Edge AI coordinator with memory budget guardrails for Kria KV260."""
+    """Three-tier Edge AI coordinator dispatching 3 FPGA pulse models on Kria KV260."""
 
     def __init__(
         self,
-        send_state_fn: Callable[[int], int],
+        fpga_pool: KriaFpgaModelPool,
         confidence_threshold: float = 0.85,
         min_ram_for_agent_mb: float = 512.0,
         slm_model_path: Optional[str] = None,
     ) -> None:
-        self._send_state = send_state_fn
+        self.fpga_pool = fpga_pool
         self.confidence_threshold = confidence_threshold
         self.min_ram_for_agent_mb = min_ram_for_agent_mb
-        self.slm_model_path = slm_model_path or os.getenv("KRIA_SLM_MODEL") or os.getenv("UNOQ_SLM_MODEL")
-        self.tools = LocalToolRegistry()
+        self.slm_model_path = (
+            slm_model_path
+            or os.getenv("KRIA_SLM_MODEL")
+            or os.getenv("UNOQ_SLM_MODEL")
+        )
+        self.tools = LocalPulseToolRegistry()
         self._llm = self._try_load_slm(self.slm_model_path)
 
     @staticmethod
@@ -138,100 +162,199 @@ class ResourceAwareOrchestrator:
         except Exception:
             return None
 
-    def _run_slm_agent(self, sample: TelemetrySample) -> Tuple[int, str, str]:
-        """Invoke llama.cpp with bounded tool context, or deterministic fallback."""
+    def _probe_candidate_models(
+        self,
+        sample: PulseSample,
+        features: PulseFeatures,
+        t1_guess: int,
+    ) -> Dict[str, FpgaModelOutput]:
+        """Probe two candidate FPGA IPs inside the shared overlay for cross-validation."""
+        if t1_guess == 2:
+            candidates = ("saturated", "regular")
+        elif t1_guess == 1:
+            candidates = ("pileup", "regular")
+        else:
+            candidates = ("regular", "pileup")
+
+        return {
+            key: self.fpga_pool.run_model(key, sample.waveform, features)
+            for key in candidates
+        }
+
+    def _run_slm_agent(
+        self,
+        sample: PulseSample,
+        features: PulseFeatures,
+        t1_guess: int,
+    ) -> Tuple[int, FpgaModelOutput, str, str]:
+        """Invoke llama.cpp with bounded tool context + FPGA probes, or deterministic fallback."""
         hist = self.tools.get_recent_history(5)
-        crest = self.tools.run_crest_factor_check(sample.peak, sample.rms)
+        morph = self.tools.inspect_pulse_morphology(features)
+        probes = self._probe_candidate_models(sample, features, t1_guess)
+        probe_summary = {
+            k: {"conf": v.confidence, "energy": v.energy_est}
+            for k, v in probes.items()
+        }
 
         if self._llm is not None:
             prompt = (
-                "You are an embedded diagnostic agent. Reply with ONE JSON object and nothing else: "
-                '{"state": 1, "reason": "short summary"} where state is 1 (WARNING) or 2 (FAULT). '
-                f"Telemetry: peak={sample.peak}, rms={sample.rms}, "
-                f"recent_anomalies={hist['anomaly_events']}, "
-                f"signature={crest['signature']}."
+                "You are an embedded FPGA pulse orchestrator for NaI(Tl) Cs-137 signals. "
+                "Reply with ONE JSON object and nothing else: "
+                '{"model": "regular|pileup|saturated", "reason": "short summary"}. '
+                f"Morphology: {json.dumps(morph)}. "
+                f"Recent history: {json.dumps(hist)}. "
+                f"FPGA probe scores: {json.dumps(probe_summary)}."
             )
             try:
-                resp = self._llm(prompt, max_tokens=48, temperature=0.1)
+                resp = self._llm(prompt, max_tokens=56, temperature=0.1)
                 raw = resp["choices"][0]["text"].strip()
                 start_idx = raw.find("{")
+                chosen_model: Optional[str] = None
+                reason = "SLM routing decision"
                 if start_idx != -1:
                     parsed, _ = json.JSONDecoder().raw_decode(raw, start_idx)
-                    state = max(0, min(2, int(parsed.get("state", 1))))
-                    reason = str(parsed.get("reason", "SLM diagnostic"))[:80]
+                    model_val = str(parsed.get("model", "")).strip().lower()
+                    if model_val in MODEL_TO_CLASS:
+                        chosen_model = model_val
+                    elif "class" in parsed:
+                        cls_val = max(0, min(2, int(parsed["class"])))
+                        chosen_model = CLASS_TO_MODEL[cls_val]
+                    reason = str(parsed.get("reason", reason))[:80]
                 else:
                     lowered = raw.lower()
-                    state = 2 if ("fault" in lowered or '"2"' in lowered) else 1
-                    reason = raw.replace("\n", " ")[:80] or "SLM response"
-                return state, "llama_cpp", reason
+                    for key in ("saturated", "pileup", "regular"):
+                        if key in lowered:
+                            chosen_model = key
+                            break
+                    reason = raw.replace("\n", " ")[:80] or reason
+
+                if chosen_model is None:
+                    chosen_model = max(probes, key=lambda k: probes[k].confidence)
+
+                fpga_out = probes.get(chosen_model) or self.fpga_pool.run_model(
+                    chosen_model, sample.waveform, features
+                )
+                return MODEL_TO_CLASS[chosen_model], fpga_out, "llama_cpp", reason
             except Exception as exc:
                 print(f"[Tier2_SLM_Error] {exc}")
 
-        if hist["anomaly_events"] >= 3 and crest["signature"] == "sustained_drift":
-            return 2, "simulated_slm", "persistent drift across recent window"
-        return 1, "simulated_slm", f"{crest['signature']} with {hist['anomaly_events']} recent events"
+        # Deterministic tool-grounded fallback when no GGUF model is loaded
+        if features.saturated_samples >= 2:
+            chosen_model = "saturated"
+            reason = f"probe confirmed clipping ({features.saturated_samples} sat pts)"
+        elif (
+            features.pos_tail_steps >= 2
+            or features.rerise_ratio >= 0.02
+            or (features.peak_idx >= 35 and features.tail_ratio >= 0.80)
+        ):
+            chosen_model = "pileup"
+            reason = (
+                f"probe confirmed pileup (tail={features.tail_ratio:.2f}, "
+                f"steps={features.pos_tail_steps})"
+            )
+        else:
+            chosen_model = max(probes, key=lambda k: probes[k].confidence)
+            reason = (
+                f"highest FPGA probe confidence ({chosen_model}={probes[chosen_model].confidence:.2f})"
+            )
 
-    def process_packet(self, packet: str) -> DecisionResult:
-        """Evaluate one telemetry packet through Tier 0, Tier 1, and optional Tier 2."""
+        fpga_out = probes.get(chosen_model) or self.fpga_pool.run_model(
+            chosen_model, sample.waveform, features
+        )
+        return MODEL_TO_CLASS[chosen_model], fpga_out, "simulated_slm", reason
+
+    def process_pulse(self, sample: PulseSample) -> DecisionResult:
+        """Evaluate one 61-sample pulse through Tier 0, Tier 1, optional Tier 2, and FPGA IP."""
         t0 = time.perf_counter()
-        sample = parse_telemetry_packet(packet)
-        self.tools.record(sample)
+        features = extract_pulse_features(sample.waveform)
         free_ram = get_free_ram_mb()
 
-        if sample.anomaly == 0:
-            self._send_state(0)
+        # Tier 0: Fast prefilter directly to FPGA regular specialist IP
+        if tier0_is_clear_regular(features):
+            fpga_out = self.fpga_pool.run_model("regular", sample.waveform, features)
+            self.fpga_pool.set_alert_state(0)
+            self.tools.record(0, features)
             elapsed = (time.perf_counter() - t0) * 1000.0
             return DecisionResult(
                 seq=sample.seq,
-                tier="Tier0_PL_Skip",
+                tier="Tier0_Regular_PL",
                 state=0,
-                confidence=0.99,
+                true_class=sample.true_class,
+                fpga_model=fpga_out.model_name,
+                fpga_backend=fpga_out.backend,
+                energy_est=fpga_out.energy_est,
+                pl_latency_us=fpga_out.pl_latency_us,
+                confidence=fpga_out.confidence,
                 latency_ms=elapsed,
                 free_ram_mb=free_ram,
                 mode="fpga_prefilter",
-                reason="below threshold",
+                reason=f"clean single peak ({fpga_out.details})",
             )
 
-        t1_state, t1_conf = tier1_fast_classify(sample)
+        # Tier 1: Lightweight router for clear saturated or clear pileup pulses
+        t1_class, t1_conf, t1_reason = tier1_fast_route(features)
         if t1_conf >= self.confidence_threshold:
-            self._send_state(t1_state)
+            model_key = CLASS_TO_MODEL[t1_class]
+            fpga_out = self.fpga_pool.run_model(model_key, sample.waveform, features)
+            self.fpga_pool.set_alert_state(t1_class)
+            self.tools.record(t1_class, features)
             elapsed = (time.perf_counter() - t0) * 1000.0
             return DecisionResult(
                 seq=sample.seq,
-                tier="Tier1_Fast",
-                state=t1_state,
+                tier="Tier1_Fast_Route",
+                state=t1_class,
+                true_class=sample.true_class,
+                fpga_model=fpga_out.model_name,
+                fpga_backend=fpga_out.backend,
+                energy_est=fpga_out.energy_est,
+                pl_latency_us=fpga_out.pl_latency_us,
                 confidence=t1_conf,
                 latency_ms=elapsed,
                 free_ram_mb=free_ram,
-                mode="lightweight_classifier",
-                reason="high confidence classification",
+                mode="lightweight_router",
+                reason=f"{t1_reason} ({fpga_out.details})",
             )
 
+        # Tier 2 RAM Guardrail: degrade safely without waking SLM
         if free_ram > 0 and free_ram < self.min_ram_for_agent_mb:
-            self._send_state(1)
+            model_key = CLASS_TO_MODEL[t1_class]
+            fpga_out = self.fpga_pool.run_model(model_key, sample.waveform, features)
+            self.fpga_pool.set_alert_state(t1_class)
+            self.tools.record(t1_class, features)
             elapsed = (time.perf_counter() - t0) * 1000.0
             return DecisionResult(
                 seq=sample.seq,
                 tier="Tier2_RAM_Guarded",
-                state=1,
+                state=t1_class,
+                true_class=sample.true_class,
+                fpga_model=fpga_out.model_name,
+                fpga_backend=fpga_out.backend,
+                energy_est=fpga_out.energy_est,
+                pl_latency_us=fpga_out.pl_latency_us,
                 confidence=t1_conf,
                 latency_ms=elapsed,
                 free_ram_mb=free_ram,
                 mode="budget_fallback",
-                reason="free RAM below threshold; degraded safely to WARNING",
+                reason="free RAM below threshold; routed via Tier 1 estimate",
             )
 
-        t2_state, mode, reason = self._run_slm_agent(sample)
-        self._send_state(t2_state)
+        # Tier 2: Bounded local agent with multi-IP FPGA probing
+        t2_class, fpga_out, mode, reason = self._run_slm_agent(sample, features, t1_class)
+        self.fpga_pool.set_alert_state(t2_class)
+        self.tools.record(t2_class, features)
         elapsed = (time.perf_counter() - t0) * 1000.0
         return DecisionResult(
             seq=sample.seq,
             tier="Tier2_Agent",
-            state=t2_state,
-            confidence=0.88,
+            state=t2_class,
+            true_class=sample.true_class,
+            fpga_model=fpga_out.model_name,
+            fpga_backend=fpga_out.backend,
+            energy_est=fpga_out.energy_est,
+            pl_latency_us=fpga_out.pl_latency_us,
+            confidence=fpga_out.confidence,
             latency_ms=elapsed,
             free_ram_mb=free_ram,
             mode=mode,
             reason=reason,
         )
-
