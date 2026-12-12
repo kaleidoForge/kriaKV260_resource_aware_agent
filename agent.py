@@ -4,6 +4,7 @@ from collections import deque
 from dataclasses import dataclass
 import json
 import os
+import sys
 import time
 from typing import Any, Deque, Dict, Optional, Tuple
 
@@ -156,10 +157,25 @@ class ResourceAwareOrchestrator:
         if not model_path or not os.path.exists(model_path):
             return None
         try:
-            from llama_cpp import Llama  # type: ignore
+            try:
+                from llama_cpp import Llama  # type: ignore
+            except ImportError:
+                # Append secondary venv at the END of sys.path so pynq-venv's NumPy 1.x is never shadowed
+                extra_paths = [
+                    p
+                    for p in (
+                        os.getenv("KRIA_EXTRA_SITE_PACKAGES"),
+                        "/home/ubuntu/kria_agent/venv/lib/python3.10/site-packages",
+                    )
+                    if p and os.path.isdir(p) and p not in sys.path
+                ]
+                for p in extra_paths:
+                    sys.path.append(p)
+                from llama_cpp import Llama  # type: ignore
 
             return Llama(model_path=model_path, n_ctx=512, n_threads=4, verbose=False)
-        except Exception:
+        except Exception as exc:
+            print(f"[Tier2_SLM_Load_Error] {exc}")
             return None
 
     def _probe_candidate_models(

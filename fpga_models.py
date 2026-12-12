@@ -55,6 +55,7 @@ class KriaFpgaModelPool:
         self.overlay: Any = None
         self.ip_handles: Dict[str, Any] = {}
         self.dma_handles: Dict[str, Any] = {}
+        self._dma_buffers: Dict[str, tuple[Any, Any]] = {}
         self.state: int = 0
 
         if overlay_path:
@@ -115,27 +116,32 @@ class KriaFpgaModelPool:
         ip = self.ip_handles.get(model_key)
 
         if dma is not None:
-            in_buf = allocate(shape=(len(waveform),), dtype=np.float32)
-            out_buf = allocate(shape=(2,), dtype=np.float32)
-            try:
-                in_buf[:] = np.clip(
-                    np.asarray(waveform, dtype=np.float32) / float(ADC_MAX),
-                    0.0,
-                    1.0,
-                )
-                if ip is not None and hasattr(ip, "write"):
-                    # Trigger ap_start on AXI-Lite control if exposed by hls4ml IP
-                    ip.write(0x00, 0x01)
-                dma.sendchannel.transfer(in_buf)
-                dma.recvchannel.transfer(out_buf)
-                dma.sendchannel.wait()
-                dma.recvchannel.wait()
-                energy_norm = float(out_buf[0])
-                energy_est = energy_norm * ENERGY_SCALES.get(model_key, ADC_MAX)
-                conf = max(0.0, min(1.0, float(out_buf[1]) or 0.95))
-            finally:
-                in_buf.freebuffer()
-                out_buf.freebuffer()
+            buf_pair = self._dma_buffers.get(model_key)
+            if buf_pair is None or len(buf_pair[0]) != len(waveform):
+                if buf_pair is not None:
+                    buf_pair[0].freebuffer()
+                    buf_pair[1].freebuffer()
+                in_buf = allocate(shape=(len(waveform),), dtype=np.float32)
+                out_buf = allocate(shape=(2,), dtype=np.float32)
+                self._dma_buffers[model_key] = (in_buf, out_buf)
+            else:
+                in_buf, out_buf = buf_pair
+
+            in_buf[:] = np.clip(
+                np.asarray(waveform, dtype=np.float32) / float(ADC_MAX),
+                0.0,
+                1.0,
+            )
+            if ip is not None and hasattr(ip, "write"):
+                # Trigger ap_start on AXI-Lite control if exposed by hls4ml IP
+                ip.write(0x00, 0x01)
+            dma.recvchannel.transfer(out_buf)
+            dma.sendchannel.transfer(in_buf)
+            dma.sendchannel.wait()
+            dma.recvchannel.wait()
+            energy_norm = float(out_buf[0])
+            energy_est = energy_norm * ENERGY_SCALES.get(model_key, ADC_MAX)
+            conf = max(0.0, min(1.0, float(out_buf[1]) or 0.95))
         elif ip is not None and hasattr(ip, "write") and hasattr(ip, "read"):
             # AXI-Lite register trigger (ap_ctrl start = 0x01)
             ip.write(0x00, 0x01)
