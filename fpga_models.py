@@ -18,6 +18,12 @@ DEFAULT_IP_MAP = {
     "saturated": "model_saturated_0",
 }
 
+ENERGY_SCALES = {
+    "regular": ADC_MAX,
+    "pileup": ADC_MAX * 1.5,
+    "saturated": ADC_MAX * 2.8,
+}
+
 
 @dataclass
 class FpgaModelOutput:
@@ -110,14 +116,22 @@ class KriaFpgaModelPool:
 
         if dma is not None:
             in_buf = allocate(shape=(len(waveform),), dtype=np.float32)
-            out_buf = allocate(shape=(4,), dtype=np.float32)
+            out_buf = allocate(shape=(2,), dtype=np.float32)
             try:
-                in_buf[:] = np.asarray(waveform, dtype=np.float32)
+                in_buf[:] = np.clip(
+                    np.asarray(waveform, dtype=np.float32) / float(ADC_MAX),
+                    0.0,
+                    1.0,
+                )
+                if ip is not None and hasattr(ip, "write"):
+                    # Trigger ap_start on AXI-Lite control if exposed by hls4ml IP
+                    ip.write(0x00, 0x01)
                 dma.sendchannel.transfer(in_buf)
                 dma.recvchannel.transfer(out_buf)
                 dma.sendchannel.wait()
                 dma.recvchannel.wait()
-                energy_est = float(out_buf[0])
+                energy_norm = float(out_buf[0])
+                energy_est = energy_norm * ENERGY_SCALES.get(model_key, ADC_MAX)
                 conf = max(0.0, min(1.0, float(out_buf[1]) or 0.95))
             finally:
                 in_buf.freebuffer()
@@ -220,3 +234,4 @@ class KriaFpgaModelPool:
         if self.has_hardware_ip(model_key):
             return self._run_pynq_ip(model_key, waveform, features)
         return self._run_simulated_model(model_key, waveform, features)
+

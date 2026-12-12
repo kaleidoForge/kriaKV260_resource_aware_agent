@@ -5,4 +5,10 @@ venv/
 models/*.gguf
 .env
 *.log
+*.jou
+*.str
+hls/trained_models/
+hls/hls_projects/
+hls/vivado_proj/
+hls/output/
 
